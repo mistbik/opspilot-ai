@@ -1,8 +1,4 @@
-import json
-import re
 from typing import Literal
-
-from pydantic import BaseModel, ConfigDict, Field
 
 Hypothesis = Literal[
     "unavailable", "authentication", "rate_limited", "timeout", "retry_exhausted",
@@ -31,21 +27,6 @@ CAUSES = {
 }
 
 
-class Decision(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    hypothesis: Hypothesis
-    evidence_ids: list[str] = Field(max_length=8)
-    citation_ids: list[str] = Field(max_length=4)
-    uncertainty: Literal["low", "medium", "high"]
-    missing_information: list[Missing] = Field(max_length=5)
-
-
-def parse_decision(text: str) -> Decision:
-    text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text, flags=re.IGNORECASE)
-    return Decision.model_validate_json(text)
-
-
 def observed_signals(evidence: list[dict]) -> set[str]:
     signals = set()
     for row in evidence:
@@ -62,63 +43,3 @@ def observed_signals(evidence: list[dict]) -> set[str]:
         elif outcome and outcome not in {"unknown", "in_progress", "delivered"}:
             signals.add("ambiguous")
     return signals
-
-
-def build_report(
-    decision: Decision | None, evidence: dict[str, dict], citations: dict[str, dict],
-    approval_id: str | None, error: str | None,
-) -> dict:
-    selected_evidence = []
-    selected_citations = []
-    hypothesis = "insufficient"
-    uncertainty = "high"
-    missing = ["attempt_history"]
-    warnings = []
-    valid_references = False
-    if decision:
-        valid_references = (
-            set(decision.evidence_ids) <= evidence.keys() and set(decision.citation_ids) <= citations.keys()
-        )
-        if not valid_references:
-            warnings.append("unverified_references")
-        selected_evidence = [evidence[key] for key in dict.fromkeys(decision.evidence_ids) if key in evidence]
-        selected_citations = [citations[key] for key in dict.fromkeys(decision.citation_ids) if key in citations]
-        supported = observed_signals(selected_evidence) | {"insufficient"}
-        if len(supported - {"healthy", "insufficient"}) >= 2:
-            supported.add("mixed")
-        if any(row.get("delivery_status") == "dead_lettered" and row["attempt_number"] >= 5
-               for row in selected_evidence):
-            supported.add("retry_exhausted")
-        if decision.hypothesis in supported:
-            hypothesis = decision.hypothesis
-            uncertainty = "high" if hypothesis == "insufficient" else decision.uncertainty
-            if hypothesis in {"authentication", "ambiguous", "mixed"} and uncertainty == "low":
-                uncertainty = "medium"
-            missing = decision.missing_information or (["attempt_history"] if hypothesis == "insufficient" else [])
-        else:
-            warnings.append("unsupported_hypothesis")
-
-    cause, action = CAUSES[hypothesis]
-    observed_codes = sorted({
-        code for row in selected_evidence
-        if (code := row.get("http_status", row.get("last_observed_status"))) is not None
-    })
-    observations = f" Recorded HTTP statuses were {', '.join(map(str, observed_codes))}." if observed_codes else ""
-    if approval_id:
-        action += " An operator may review the pending retry approval."
-    return {
-        "summary": f"{cause}.{observations}", "root_cause_code": hypothesis,
-        "suspected_root_cause": cause, "supporting_evidence": selected_evidence,
-        "documentation_citations": selected_citations, "uncertainty": uncertainty,
-        "missing_information": [MISSING[key] for key in dict.fromkeys(missing)],
-        "recommended_action": action, "approval_id": approval_id,
-        "status": "incomplete" if error or warnings else "completed", "error": error,
-        "warnings": warnings, "references_verified": valid_references,
-    }
-
-
-def decision_json(hypothesis, evidence_ids, citation_ids, missing_information=(), uncertainty="medium") -> str:
-    return json.dumps({
-        "hypothesis": hypothesis, "evidence_ids": evidence_ids, "citation_ids": citation_ids,
-        "uncertainty": uncertainty, "missing_information": list(missing_information),
-    })

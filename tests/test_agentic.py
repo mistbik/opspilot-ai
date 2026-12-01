@@ -50,9 +50,10 @@ def test_api_agent_proposes_only_then_operator_approves_and_worker_verifies(
 ):
     endpoint_id, delivery_id = delivery_setup
     body = {"endpoint_id": endpoint_id, "delivery_id": delivery_id,
-            "question": "Is a manual retry appropriate after recovery?",
-            "allow_approval_proposal": True}
-    response = postgres_client.post(REPORTS, headers=OPERATOR, json=body)
+            "question": "Is a manual retry appropriate after recovery?"}
+    preview = postgres_client.post(REPORTS, headers=OPERATOR, json=body)
+    assert preview.status_code == 200 and preview.json()["approval_id"] is None
+    response = postgres_client.post(REPORTS, headers=OPERATOR, json={**body, "allow_approval_proposal": True})
     assert response.status_code == 200
     report = response.json()
     assert report["status"] == "completed"

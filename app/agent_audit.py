@@ -5,7 +5,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.agent_report import CAUSES, MISSING, build_report
+from app.agent_report import CAUSES, MISSING
 from app.agent_tools import DatabaseToolExecutor, Scope, redact
 from app.constrained_investigation import ConstrainedInvestigation
 from app.llm import AgentSettings, ProviderError, provider_from_settings
@@ -75,10 +75,21 @@ def run_details(engine, run_id) -> dict | None:
         }
 
 
+def incomplete_report(error: str) -> dict:
+    cause, action = CAUSES["insufficient"]
+    return {
+        "summary": cause, "root_cause_code": "insufficient", "suspected_root_cause": cause,
+        "supporting_evidence": [], "documentation_citations": [], "uncertainty": "high",
+        "missing_information": [MISSING["attempt_history"]], "recommended_action": action,
+        "approval_id": None, "status": "incomplete", "error": error,
+        "warnings": [], "references_verified": False,
+    }
+
+
 def constrained_report(result: dict) -> dict:
     decision = result["decision"]
     if decision is None:
-        return build_report(None, {}, {}, None, result["validation_error"] or "invalid_classification")
+        return incomplete_report(result["validation_error"] or "invalid_classification")
     code = decision["diagnosis_code"]
     cause, action = CAUSES[code]
     if result["approval_id"]:
@@ -108,18 +119,18 @@ async def audited_investigation(engine, settings: AgentSettings, scope: Scope, q
                                        allow_approval_proposal=allow_approval_proposal)
         report = constrained_report(await run.run(question))
     except ProviderError as error:
-        report = build_report(None, {}, {}, None, str(error))
+        report = incomplete_report(str(error))
     except TimeoutError:
-        report = build_report(None, {}, {}, None, "investigation_timeout")
+        report = incomplete_report("investigation_timeout")
     except asyncio.CancelledError:
-        report = build_report(None, {}, {}, None, "investigation_cancelled")
+        report = incomplete_report("investigation_cancelled")
         await asyncio.shield(asyncio.to_thread(
             finish_run, engine, run_id, report, run.model_calls if run else 0, executor.trace.copy(),
             round((monotonic() - started) * 1000)
         ))
         raise
     except Exception:
-        report = build_report(None, {}, {}, None, "agent_execution_failed")
+        report = incomplete_report("agent_execution_failed")
     latency = round((monotonic() - started) * 1000)
     await asyncio.to_thread(finish_run, engine, run_id, report, run.model_calls if run else 0,
                             executor.trace.copy(), latency)

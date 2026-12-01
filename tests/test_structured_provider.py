@@ -24,7 +24,7 @@ def test_ollama_sends_schema_and_parses_only_objects(monkeypatch, content):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
         transport=httpx.MockTransport(respond), **kwargs
     ))
-    provider = NativeProvider("ollama", "test-model", "http://127.0.0.1:11434/api/chat", "", think=False)
+    provider = NativeProvider("test-model", "http://127.0.0.1:11434/api/chat", "", think=False)
     if content == '{"plan":"skip"}':
         result = asyncio.run(provider.generate_structured(messages, schema))
         assert Plan.model_validate(result).plan == "skip"

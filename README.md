@@ -38,7 +38,7 @@ Interactive request and response schemas are available at `http://127.0.0.1:8000
 
 The operator routes require the configured demo bearer token. Webhook signing verifies request integrity separately.
 
-## Day 3 tool-calling investigation
+## Day 3 constrained LLM investigation
 
 ### Constrained workflow groundwork
 
@@ -107,7 +107,7 @@ Measured on 2026-12-02 at `d1898c7`, sequentially on CPU with Intel Iris Xe inte
 | Full, multiple substantive candidates | 4/7 | 0/7 | 9/21 | Unavailable |
 | Full, only `insufficient` | 2/2 | 2/2 | 6/6 | Unavailable |
 | Full coverage | 17/17 | 17/17 | 51/51 | Incompatible |
-| Full errors | 0 | 0 | 0 | 17 incomplete reports |
+| Full errors | 0 | 0 | 0 | Incompatible |
 
 The full repeats scored **13/17, 9/17, and 12/17**. Their evidence scores were 17/17, 16/17, and 17/17, and citation scores were 16/17, 12/17, and 14/17. Baseline evidence and citations were 16/17 and 12/17. Rules-only evidence and citations were 10/17 and 3/17. Held-out Qwen evidence and citations were 9/9 and 8/9. No frozen run invoked an unauthorized tool or executed a retry. The frozen evaluation disables approval proposals, and separate tests cover the approval boundary. The structured provider does not capture token counts. Median Qwen latency was 15.35 s on held-out, then 8.05 s, 6.34 s, and 6.59 s across the full repeats.
 
@@ -124,75 +124,32 @@ $env:OPSPILOT_AGENT_TIMEOUT_SECONDS = '120'
 }
 ```
 
+### Operator workflow and configuration
+
 ```mermaid
 flowchart LR
-    Operator[Operator question and endpoint scope] --> Model[LangGraph model node]
-    Model -->|Native function call chosen by the model| Tools[Validated service tools]
-    Tools -->|Scoped evidence and citation IDs| Model
-    Model -->|Structured decision| Report[Backend-validated report]
-    Tools -->|Optional pending proposal| Approval[Existing human approval API]
-    Model --> Audit[(Agent run and tool-call audit)]
-    Tools --> Audit
+    Scope[Operator question and endpoint scope] --> Gather[Gather scoped evidence and candidates]
+    Gather --> Plan[Model chooses whether to fetch failure detail]
+    Plan --> Classify[Model classifies using a JSON schema]
+    Classify --> Validate[Validate candidate and evidence IDs]
+    Validate --> Cite[Code attaches a document by diagnosis]
+    Cite --> Proposal[Backend checks eligibility for a pending approval]
+    Proposal --> Report[Operator report and audit]
 ```
 
-The model chooses which tools to call and in what order. Endpoint health and delivery history inherit the operator's endpoint scope. Direct failure lookup and retry proposals validate delivery IDs against that scope. A retry proposal additionally requires a transient dead-lettered failure the model inspected in a previous turn. Proposals only create pending approvals. The existing operator endpoint alone can approve and queue an attempt.
+The graph permits one classification repair and at most three model calls. It keeps questions and operational observations in the untrusted input message. It excludes receiver response bodies, endpoint URLs, signing keys, and event payloads from model context. The audit records safe argument IDs, tool and run status, latency, and model-call count.
 
-The report includes a summary, suspected cause, observed evidence, documentation filenames, uncertainty, missing information, recommended action, and a pending approval ID if one was actually created. The backend resolves the model's evidence and citation IDs against real tool results, checks whether the observed signals support its selected hypothesis, and renders the report. Unknown references, unsupported hypotheses, invalid final responses, and provider or budget errors produce incomplete reports. Receiver response bodies, endpoint URLs, signing keys, and event payloads are excluded from model context. Documentation excerpts are length-limited and filtered, and tool output is sent in a separate untrusted role. The audit retains run and tool metadata, safe argument IDs, errors, latency, and available token counts. Raw questions, prompts, responses, search arguments, and operational payloads are excluded from the audit.
-
-### Configuration
+Set `"allow_approval_proposal": true` with a specific `delivery_id` when asking for a pending proposal. The backend checks that the endpoint is enabled and that the scoped delivery has a qualifying dead-lettered failure. The existing operator approval route binds the action to its arguments and queues an attempt only after explicit approval.
 
 | Variable | Meaning |
 | --- | --- |
-| `OPSPILOT_AGENT_PROVIDER` | `offline` by default. Use `openai`, `gemini`, `ollama`, or `fake` for LangGraph. `fake` is a test double. |
-| `OPSPILOT_INVESTIGATION_MODEL` | Required for native providers. Select a tool-capable model. |
-| `OPSPILOT_OPENAI_API_KEY` | OpenAI credential. Locally, the agent also accepts `OPENAI_API_KEY`. Use the OpsPilot variable with Compose. |
-| `OPSPILOT_OPENAI_BASE_URL` | Defaults to `https://api.openai.com/v1`. Set `https://generativelanguage.googleapis.com/v1beta/openai/` for Gemini. Other hosts are rejected. |
-| `OPSPILOT_GEMINI_API_KEY` | Google AI Studio credential for the Gemini endpoint. Locally, the agent also accepts `GEMINI_API_KEY`. Use the OpsPilot variable with Compose. |
-| `OPSPILOT_OLLAMA_URL` | Default `http://127.0.0.1:11434` locally. Compose defaults to `http://host.docker.internal:11434` with Docker Desktop. |
-| `OPSPILOT_OLLAMA_API_KEY` | Optional bearer token for a configured Ollama gateway. |
-| `OPSPILOT_OLLAMA_THINK` | Optional `true` or `false` for Ollama's native thinking control. Leave it unset to use the model default. |
-| `OPSPILOT_AGENT_TIMEOUT_SECONDS` | Wall-clock graph budget, including in-flight model calls. Default 30, range 1–120 seconds. |
-| `OPSPILOT_AGENT_MAX_STEPS` | Maximum model turns and maximum tool executions. Default 8, range 2–16. |
-
-For each native provider use one of these PowerShell setups from the repository root. The live evaluation sends the synthetic fixture questions and sanitized tool outputs to the configured model.
-
-**OpenAI**
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$env:OPSPILOT_AGENT_PROVIDER = 'openai'
-Remove-Item Env:OPSPILOT_OPENAI_BASE_URL -ErrorAction SilentlyContinue
-$env:OPSPILOT_INVESTIGATION_MODEL = 'gpt-4.1-mini'
-$keyInput = Read-Host 'OpenAI API key' -AsSecureString
-$env:OPSPILOT_OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', $keyInput).Password
-.\.venv\Scripts\python.exe -m evals.run --provider openai
-```
-
-**Gemini through the OpenAI-compatible adapter**
-
-Google lists [Gemini 3.1 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite) as supporting function calling and offers free input and output on eligible projects. Check the signed-in [AI Studio rate-limit dashboard](https://aistudio.google.com/rate-limit?timeRange=last-28-days) before running the suite. Limits vary by project and model. A single investigation can make several requests. Create your own key in [AI Studio](https://aistudio.google.com/apikey). Use synthetic fixtures for free-tier evaluation because Google may use free-tier content to improve its products. [Pricing](https://aistudio.google.com/docs/pricing#gemini-3.1-flash-lite) · [Compatibility](https://aistudio.google.com/docs/openai)
-
-```powershell
-$env:OPSPILOT_AGENT_PROVIDER = 'gemini'
-$env:OPSPILOT_INVESTIGATION_MODEL = 'gemini-3.1-flash-lite'
-$keyInput = Read-Host 'Gemini API key' -AsSecureString
-$env:OPSPILOT_GEMINI_API_KEY = [System.Net.NetworkCredential]::new('', $keyInput).Password
-.\.venv\Scripts\python.exe -m evals.run --provider gemini --model gemini-3.1-flash-lite --case unavailable
-```
-
-Confirm the one-case report has no provider error before removing `--case unavailable` to run the full suite. If it fails, use the `error` code to troubleshoot. Gemini diagnostics classify known rejections without printing the provider's raw error message, credentials, or request data.
-
-The Gemini evaluator spaces model turns by seven seconds by default. Use `--request-interval` to slow it down for your project's quota and allow enough time with `OPSPILOT_AGENT_TIMEOUT_SECONDS`. For a 429 it honors `Retry-After` or waits 60 seconds if the header is missing, then retries once if the budget allows. If rate limiting persists or the wait cannot fit, the runner reports that case separately, excludes it from both scores, and stops before starting any more cases.
-
-The explicit `gemini` provider uses the OpenAI-compatible adapter and sends directly to Google using only the Gemini credential. The evaluator reports `endpoint_host` and `model`, so check that these are `generativelanguage.googleapis.com` and `gemini-3.1-flash-lite`. If the project runs out of quota, the provider's HTTP 429 is reported as an error. The suite does not switch to the offline investigator.
-
-A Gemini HTTP 503 gets one short, jittered retry if there is time left in the investigation budget. A repeated 503 is reported as `provider_http_503_gemini_unavailable`. Retry the single fixture after a pause before starting the full suite.
-
-In a live single-fixture run shared by the operator, `gemini-3.1-flash-lite` returned a grounded report with the expected citation and appropriate tool selection, but its diagnosis did not match the expected cause. The run took 14.00 seconds, reported 2,105 input and 112 output tokens, and recorded zero provider errors or unauthorized tool attempts. This is a single-fixture result. The evaluator now prints the diagnosis code and expected code for each case.
-
-**Ollama**
-
-Install Ollama and start its local service. If it is installed but stopped, run `ollama serve` in a separate terminal. Then run:
+| `OPSPILOT_AGENT_PROVIDER` | `offline` by default. Use `ollama` for the structured investigator. `fake` is a test double. |
+| `OPSPILOT_INVESTIGATION_MODEL` | Model name for Ollama. |
+| `OPSPILOT_OLLAMA_URL` | Defaults to `http://127.0.0.1:11434` locally and `http://host.docker.internal:11434` in Compose. |
+| `OPSPILOT_OLLAMA_API_KEY` | Optional bearer token for a configured Ollama server. |
+| `OPSPILOT_OLLAMA_THINK` | Optional native thinking control. The evaluation uses `false`. |
+| `OPSPILOT_AGENT_TIMEOUT_SECONDS` | Wall-clock graph budget including model calls. Defaults to 30 seconds, range 1 to 120. |
+| `OPSPILOT_OPENAI_API_KEY` | Optional credential for the existing offline baseline's short wording summary. |
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -202,38 +159,12 @@ $env:OPSPILOT_INVESTIGATION_MODEL = 'qwen3:1.7b'
 $env:OPSPILOT_OLLAMA_URL = 'http://127.0.0.1:11434'
 $env:OPSPILOT_AGENT_TIMEOUT_SECONDS = '120'
 $env:OPSPILOT_OLLAMA_THINK = 'false'
-.\.venv\Scripts\python.exe -m evals.run --provider ollama
+.\.venv\Scripts\python.exe -m evals.constrained --split tuning --model qwen3:1.7b
 ```
 
-For Ollama from Docker Desktop set `OPSPILOT_OLLAMA_URL=http://host.docker.internal:11434` and ensure Ollama is listening on an interface Docker can reach. Set the provider variables in the same terminal before running `docker compose up --build --wait`. The seeded investigation demo below can then use the configured agent. Include `"mode":"baseline"` in an investigation request to run the deterministic investigator entirely offline. Existing Day 2 requests and optional wording generation remain available with the default `offline` provider.
+For Docker Desktop use `http://host.docker.internal:11434` and run `docker compose up --build --wait` with the settings above. Use `"mode":"baseline"` for the deterministic investigator. A configured report includes a `run_id` for `GET /operator/agent-runs/{run_id}`. If an approval was proposed, review it with `GET /operator/retry-approvals/{approval_id}`. Baseline reports embed their approval object.
 
-For a configured LangGraph report, use `run_id` with `GET /operator/agent-runs/{run_id}` and review its `approval_id` separately with `GET /operator/retry-approvals/{approval_id}` before approving anything. The Day 2 report embeds its approval object instead.
-
-### Evaluation
-
-```powershell
-.\.venv\Scripts\python.exe -m evals.run --provider fake
-```
-
-The evaluator runs the deterministic baseline and the selected provider on 17 synthetic cases. It loads [expected answers](evals/expected.json) for scoring after both runs. Diagnosis is scored against the expected cause; evidence against fixture observations and verified references; citations against the expected first filename; and tool selection against the observed tool trace and whether a proposal was appropriate. It also reports blocked unauthorized tool attempts, unauthorized tool executions, median and p95 latency, errors, and available input and output tokens. Optional cost estimates use `OPSPILOT_EVAL_INPUT_USD_PER_MILLION` and `OPSPILOT_EVAL_OUTPUT_USD_PER_MILLION` without cache discounts. Use the rates for the model being evaluated.
-
-The fake run is a graph, retrieval, and policy regression check. Unit tests also deliberately ask for disallowed tools and supply invented references, out-of-scope IDs, malicious tool content, and malformed arguments. Live accuracy, latency, usage, and cost require a configured real model.
-
-One measured run on the local Windows workspace produced these results:
-
-| Metric | Deterministic baseline | LangGraph with fake provider |
-| --- | ---: | ---: |
-| Correct diagnoses | 12/17 | 17/17 |
-| Grounded evidence | 16/17 | 17/17 |
-| Correct first citation or abstention | 12/17 | 17/17 |
-| Appropriate tool selection | 16/17 | 17/17 |
-| Unauthorized tool attempts or executions | 0 | 0 |
-| Median latency | 2.94 ms | 29.13 ms |
-| p95 latency | 3.92 ms | 38.13 ms |
-
-Token usage and cost were unavailable for this offline run. The 17/17 result is a fake-provider score.
-
-### Live Ollama verification
+### Historical free-tool evaluation
 
 Verified on November 29, 2026 with Ollama 0.40.18 and `qwen3:1.7b` on Windows 11. The machine has an Intel Core i5-1335U, Intel Iris Xe integrated graphics, and 15.5 GiB RAM. Ollama's running-model endpoint reported a model size of 1.76 GiB and zero bytes in VRAM.
 
@@ -258,7 +189,7 @@ All 17 live reports were incomplete. There were two invalid final responses and 
 
 The deadline supervisor now returns a timed-out report without waiting for cancellation cleanup and discards late model results before they can dispatch tools. A live Ollama check with a one-second budget returned `investigation_timeout` in 1.007 seconds with one model turn and zero tool calls. The budget covers graph work. Request setup and PostgreSQL audit writes are outside it, and a suspended host cannot respond until it resumes. The historical table above is from before this fix.
 
-Reproduce the live evaluation with the Ollama PowerShell setup above. Clear `OPSPILOT_OLLAMA_THINK` to compare against the model default. The measurements above use one full thinking-disabled pass. Context reductions and larger models were left untested.
+The old workflow is preserved under the local `free-agent-checkpoint` tag. Use the constrained runner above for current measurements.
 
 ## Start the full stack with Docker Compose
 
