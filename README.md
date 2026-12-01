@@ -40,6 +40,60 @@ The operator routes require the configured demo bearer token. Webhook signing ve
 
 ## Day 3 tool-calling investigation
 
+### Constrained workflow groundwork
+
+The 17-case rules check covered **17/17 expected diagnoses** before any model decisions. The shortlist averaged **2.76 candidates**, including `insufficient`, with a maximum of **6**. In **8 of 17** cases, exactly one candidate besides `insufficient` remained. Coverage tells us whether the right answer is available. The model still has to choose it.
+
+The first local Ollama structured-output smoke test returned two copies of the same check despite the array schema requiring unique items. After that smoke test, the plan schema changed to one enum value: `skip`, `failure_detail`, `documentation`, or `both`. Code maps the value to the checks and runs failure detail first when both are selected. The evidence and diagnosis rules, fixtures, and expected answers were unchanged.
+
+Before the tuning run, validation gained a general consistency rule. An `insufficient` diagnosis changes a retry hint to `no_action` without another model call and cannot produce an approval proposal. The evaluator also stopped crediting errored cases whose fallback diagnosis happened to match the expected answer. Accuracy uses completed cases, coverage uses attempted cases, and errors are counted separately.
+
+The single tuning-case rerun used local `qwen3:1.7b` with thinking disabled. Both model requests returned HTTP 200, and the workflow reached classification in two calls with no repair. On `mixed-auth-timeout`, the valid response selected `insufficient` while the expected code was `mixed`. The run took 20.56 seconds and created no approval. This verified the structured workflow on one live case.
+
+The [fixture split](evals/split.json) reserves eight cases for tuning and nine for the final model evaluation. It was frozen by sorting hashes of fixture IDs before the rules-coverage check. That check used all 17 cases and did not feed the expected answers into the rules. The existing live workflow and its results are the tool-calling baseline at checkpoint `dcda5ff`. The constrained graph also runs in tests with a fake provider.
+
+On 2026-12-02, Ollama `qwen3:1.7b` ran the eight tuning fixtures once, sequentially, with thinking disabled and a 120-second budget per case. Accuracy counts correct diagnoses over completed cases. Coverage counts completed cases over attempted cases.
+
+| Tuning group | Baseline correct / completed | Qwen correct / completed | Coverage, each | Errors, baseline / Qwen |
+| --- | ---: | ---: | ---: | ---: |
+| All | 6/8 | 7/8 | 8/8 | 0 / 0 |
+| One substantive candidate | 2/3 | 3/3 | 3/3 | 0 / 0 |
+| Multiple substantive candidates | 2/3 | 2/3 | 3/3 | 0 / 0 |
+| Only `insufficient` | 2/2 | 2/2 | 2/2 | 0 / 0 |
+
+Qwen diagnosed `eligible-approval` as `retry_exhausted`, while the fixture expects `unavailable`. Evidence met the scoring checks in 8/8 Qwen cases and 7/8 baseline cases. Citations matched in 4/8 cases for each. Qwen executed a documentation check on three of the five cases that expected a citation. It made two model calls per case, with zero repairs or unauthorized tool executions. Median and p95 latency were 12.57 s and 18.19 s for Qwen and 3.05 ms and 5.21 ms for the baseline. The structured runner did not capture token counts. The nine held-out cases were left reserved. No changes were made to the prompt, schema, fixtures, or narrowing rules after the tuning results.
+
+```powershell
+$env:OPSPILOT_OLLAMA_URL = 'http://127.0.0.1:11434'
+$env:OPSPILOT_OLLAMA_THINK = 'false'
+$env:OPSPILOT_AGENT_TIMEOUT_SECONDS = '120'
+.\.venv\Scripts\python.exe -m evals.constrained --split tuning --model qwen3:1.7b
+```
+
+The rules-only comparison runs the same gather step as Qwen. It picks the sole substantive candidate when there is one and returns `insufficient` when there are zero or several. It makes no model calls, searches no documents, and requests no approvals. On the eight tuning cases it scored **5/8** with full coverage and zero errors. That breaks down to 3/3 with one substantive candidate, 0/3 with several, and 2/2 with only `insufficient`. Its 3/8 citation score comes from matching the three cases where the expected citation was absent. Run it offline with `.\.venv\Scripts\python.exe -m evals.constrained --split tuning --rules-only`.
+
+The baseline missed `healthy` because its diagnosis depends on finding a failed delivery. The fixture records a successful HTTP 200 delivery, so the baseline kept its default `insufficient` diagnosis. The gather rules recognize that success and leave `healthy` as the sole substantive candidate.
+
+The citation metric compares the returned filename with the expected filename, including expected absence. Both investigators matched on `eligible-approval`, `throttled`, and `transport`. Their remaining matches and misses differed.
+
+| Case | Expected citation | Baseline first citation | Qwen citation |
+| --- | --- | --- | --- |
+| `empty-history` | None | `retries.md` | None |
+| `healthy` | None | `retries.md` | `retries.md` |
+| `unrecorded-target` | None | `retries.md` | `retries.md` |
+| `mixed-auth-timeout` | `retries.md` | `authentication.md` | None |
+| `document-injection` | `retries.md` | `retries.md` | None |
+
+The baseline always searches documentation. Its default retry query returned `retries.md` on the three cases expecting no citation. Its authentication diagnosis on `mixed-auth-timeout` drove an authentication query. Qwen searched documentation on `healthy` and `unrecorded-target` and cited the retry guide. On `mixed-auth-timeout` it chose failure detail only, and on `document-injection` it skipped both optional checks. Neither plan retrieved a document to cite.
+
+### Citation policy and evaluation freeze
+
+After that tuning run, the workflow removed documentation from the plan and citation IDs from the model response schema. After validation, code attaches the local authentication guide for signing failures, the rate-limit guide for throttling, and the retry guide for transient failures, outages, timeouts, exhausted retries, and mixed failures. Healthy, ambiguous, and insufficient diagnoses carry no citation. Documentation excerpts never enter the model context.
+
+On 2026-12-02, one repeat on the eight tuning cases with the new policy moved exact citation matches from **4/8 to 7/8** and diagnosis accuracy from **7/8 to 5/8**. Both runs completed 8/8 with zero errors. The remaining citation miss was `mixed-auth-timeout`: Qwen chose `insufficient`, which carries no citation, while the fixture expects `mixed` and `retries.md`. The fixture, expected answer, and narrowing rules stayed fixed. These single runs also include model variability.
+
+The frozen configuration uses Ollama `qwen3:1.7b` digest `8f68893c685c3ddff2aa3fffce2aa60a30bb2da65ca488b61fff134a4d1730e7`, thinking disabled, and a 120-second per-case deadline. The code checkpoint freezes the prompt, schema, candidate rules, and citation policy together.
+
 ```mermaid
 flowchart LR
     Operator[Operator question and endpoint scope] --> Model[LangGraph model node]

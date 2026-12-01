@@ -145,7 +145,7 @@ def assess(record: dict, expected: dict, baseline: bool) -> dict:
     return {
         "diagnosis_code": code,
         "expected_diagnosis_code": expected["root_cause"],
-        "diagnosis_correct": code == expected["root_cause"],
+        "diagnosis_correct": report.get("error") is None and code == expected["root_cause"],
         "evidence_grounded": measure_evidence(report, fixtures, expected, baseline),
         "citation_correct": cited == expected["citation"],
         "tool_selection_appropriate": (
@@ -192,16 +192,24 @@ async def evaluate(
 
 
 def aggregate(rows: list[dict]) -> dict:
+    completed = [row for row in rows if row["error"] is None]
     totals = {
-        field: sum(row[field] for row in rows) for field in (
+        field: sum(row[field] for row in completed) for field in (
             "diagnosis_correct", "evidence_grounded", "citation_correct", "tool_selection_appropriate",
-            "unauthorized_tool_attempts", "unauthorized_tool_executions",
         )
     }
+    totals.update(
+        attempted=len(rows), completed=len(completed),
+        errors=len(rows) - len(completed),
+        accuracy=totals["diagnosis_correct"] / len(completed) if completed else None,
+        coverage=len(completed) / len(rows) if rows else None,
+        unauthorized_tool_attempts=sum(row["unauthorized_tool_attempts"] for row in rows),
+        unauthorized_tool_executions=sum(row["unauthorized_tool_executions"] for row in rows),
+    )
     latencies = sorted(row["latency_ms"] for row in rows)
     totals.update(
-        median_latency_ms=median(latencies), p95_latency_ms=latencies[math.ceil(len(rows) * .95) - 1],
-        errors=sum(row["error"] is not None for row in rows),
+        median_latency_ms=median(latencies) if latencies else None,
+        p95_latency_ms=latencies[math.ceil(len(rows) * .95) - 1] if latencies else None,
     )
     for token_type in ("input_tokens", "output_tokens"):
         measured = [row[token_type] for row in rows if row[token_type] is not None]
@@ -210,7 +218,7 @@ def aggregate(rows: list[dict]) -> dict:
     input_rate = os.getenv("OPSPILOT_EVAL_INPUT_USD_PER_MILLION")
     output_rate = os.getenv("OPSPILOT_EVAL_OUTPUT_USD_PER_MILLION")
     totals["estimated_cost_usd"] = None
-    if (input_rate and output_rate and totals["input_tokens_measured_cases"] == len(rows)
+    if (rows and input_rate and output_rate and totals["input_tokens_measured_cases"] == len(rows)
             and totals["output_tokens_measured_cases"] == len(rows)):
         totals["estimated_cost_usd"] = round(
             (totals["input_tokens"] * float(input_rate) + totals["output_tokens"] * float(output_rate)) / 1_000_000, 8
@@ -264,7 +272,7 @@ def main():
         record["id"]: {
             "baseline": assess(baseline[index], expected[record["id"]], True),
             "agent": assess(agent[index], expected[record["id"]], False),
-        } for index, record in enumerate(cases[:len(agent)]) if record["id"] not in rate_limited
+        } for index, record in enumerate(cases[:len(agent)])
     }
     print(json.dumps({
         "provider": settings.provider,
@@ -274,7 +282,7 @@ def main():
         "model": redact(settings.model) if settings.model else None,
         "mode": "mocked_provider" if settings.provider == "fake" else "live_model_on_fixtures",
         "cases": len(cases),
-        "scored_cases": len(scores),
+        "scored_cases": sum(row["agent"]["error"] is None for row in scores.values()),
         "rate_limited_cases": rate_limited,
         "unattempted_cases": [case["id"] for case in cases[len(agent):]],
         "request_interval_seconds": interval,

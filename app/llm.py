@@ -150,6 +150,51 @@ class NativeProvider:
         self.gemini = url == f"{GEMINI_BASE_URL}/chat/completions"
         self.show_google_400 = False
 
+    async def generate_structured(self, messages: list[dict], schema: dict,
+                                  timeout: float = 30) -> dict:
+        if self.provider != "ollama":
+            raise ProviderError("structured_provider_not_supported")
+        body = {"model": self.model, "messages": messages, "format": schema, "stream": False,
+                "options": {"num_predict": 1200}}
+        if self.think is not None:
+            body["think"] = self.think
+        headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
+        try:
+            async with asyncio.timeout(timeout):
+                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                    async with client.stream("POST", self.url, json=body, headers=headers) as response:
+                        response.raise_for_status()
+                        content = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            content.extend(chunk)
+                            if len(content) > 262144:
+                                raise ProviderError("provider_response_too_large")
+            result = json.loads(json.loads(content)["message"]["content"])
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+        except (TimeoutError, httpx.TimeoutException):
+            raise ProviderError("provider_timeout") from None
+        except httpx.HTTPStatusError as error:
+            raise ProviderError(f"provider_http_{error.response.status_code}") from None
+        except httpx.HTTPError:
+            raise ProviderError("provider_unreachable") from None
+        except (ValueError, KeyError, TypeError):
+            raise ProviderError("invalid_structured_response") from None
+
+    async def respond(self, instructions: str, data: dict, schema: dict, timeout: float) -> str:
+        messages = [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": json.dumps(data)},
+        ]
+        try:
+            return json.dumps(await self.generate_structured(messages, schema, timeout))
+        except ProviderError as error:
+            if str(error) == "invalid_structured_response":
+                # The graph's Pydantic validator owns the single repair.
+                return ""
+            raise
+
     def _show_gemini_400(self, content: bytes, messages: list[dict]) -> None:
         from app.agent_tools import redact
 
