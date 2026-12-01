@@ -148,6 +148,7 @@ class AgentRun(Base):
     endpoint_id: Mapped[int]
     delivery_id: Mapped[int | None]
     provider: Mapped[str] = mapped_column(String(20))
+    source: Mapped[str] = mapped_column(String(10), server_default="api")
     model: Mapped[str] = mapped_column(String(160))
     status: Mapped[str] = mapped_column(String(20))
     error: Mapped[str | None] = mapped_column(String(80))
@@ -166,6 +167,7 @@ class AgentToolCall(Base):
     run_id: Mapped[UUID] = mapped_column(ForeignKey("agent_runs.id"))
     ordinal: Mapped[int]
     tool: Mapped[str] = mapped_column(String(40))
+    source: Mapped[str] = mapped_column(String(10), server_default="api")
     arguments: Mapped[dict[str, int]] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(20))
     error: Mapped[str | None] = mapped_column(String(80))

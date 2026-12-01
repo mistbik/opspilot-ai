@@ -2,6 +2,7 @@ import asyncio
 from time import monotonic
 from uuid import uuid4
 
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -12,31 +13,41 @@ from app.llm import AgentSettings, ProviderError, provider_from_settings
 from app.models import AgentRun, AgentToolCall
 
 
-def start_run(engine, run_id, scope: Scope, settings: AgentSettings):
+def start_run(engine, run_id, scope: Scope, settings: AgentSettings, *, source: str = "api"):
     with Session(engine) as session, session.begin():
         session.add(AgentRun(
             id=run_id, endpoint_id=scope.endpoint_id, delivery_id=scope.delivery_id,
-            provider=settings.provider, model=redact(settings.model)[:160], status="running",
+            provider=settings.provider, source=source, model=redact(settings.model)[:160], status="running",
         ))
 
 
 class AuditedExecutor(DatabaseToolExecutor):
-    def __init__(self, engine):
-        super().__init__(engine)
+    def __init__(self, engine, *, source: str = "api", allowed_endpoints: frozenset[int] | None = None):
+        super().__init__(engine, allowed_endpoints=allowed_endpoints)
+        self.source = source
         self.trace = []
 
     def run(self, name, arguments, scope, timeout_ms):
         started = monotonic()
         status = "ok"
+        error = None
         try:
             return super().run(name, arguments, scope, timeout_ms)
+        except HTTPException as exc:
+            status = "denied"
+            error = {403: "scope_or_policy_denied", 404: "resource_not_found",
+                     422: "invalid_tool_arguments"}.get(exc.status_code, "tool_request_denied")
+            raise
         except Exception:
             status = "error"
+            error = "tool_execution_failed"
             raise
         finally:
             self.trace.append({
-                "tool": name, "arguments": {key: arguments[key] for key in ("delivery_id",) if key in arguments},
-                "status": status, "error": None if status == "ok" else "tool_execution_failed",
+                "tool": name, "source": self.source,
+                "arguments": {"delivery_id": arguments["delivery_id"]}
+                if type(arguments.get("delivery_id")) is int else {},
+                "status": status, "error": error,
                 "latency_ms": round((monotonic() - started) * 1000),
             })
 
@@ -63,12 +74,12 @@ def run_details(engine, run_id) -> dict | None:
             select(AgentToolCall).where(AgentToolCall.run_id == run_id).order_by(AgentToolCall.ordinal)
         )
         return {
-            "run_id": row.id, "provider": row.provider, "model": row.model, "status": row.status,
+            "run_id": row.id, "provider": row.provider, "source": row.source, "model": row.model, "status": row.status,
             "endpoint_id": row.endpoint_id, "delivery_id": row.delivery_id,
             "created_at": row.created_at, "error": row.error, "latency_ms": row.latency_ms,
             "model_turns": row.model_turns, "input_tokens": row.input_tokens, "output_tokens": row.output_tokens,
             "tool_calls": [
-                {"tool": trace.tool, "arguments": trace.arguments, "status": trace.status,
+                {"tool": trace.tool, "source": trace.source, "arguments": trace.arguments, "status": trace.status,
                  "error": trace.error, "latency_ms": trace.latency_ms}
                 for trace in traces
             ],

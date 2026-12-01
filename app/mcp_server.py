@@ -4,16 +4,50 @@ import os
 import sys
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Annotated
+from uuid import uuid4
 
+from fastapi import HTTPException
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy import inspect
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.agent_audit import AuditedExecutor, finish_run, start_run
+from app.agent_tools import Scope
+from app.llm import AgentSettings
 
 ResourceId = Annotated[int, Field(strict=True, gt=0, le=2147483647)]
 Query = Annotated[str, Field(strict=True, min_length=1, max_length=180)]
 MAX_GRANT_BYTES = 64 * 1024
 MAX_SESSION_CALLS = 30
+TOOL_TIMEOUT_MS = 3000
+
+
+def require_audit_schema(engine) -> None:
+    try:
+        with engine.connect() as connection:
+            schema = inspect(connection)
+            ready = all(
+                schema.has_table(table) and any(column["name"] == "source" for column in schema.get_columns(table))
+                for table in ("agent_runs", "agent_tool_calls")
+            )
+    except SQLAlchemyError:
+        raise ValueError("MCP database unavailable") from None
+    if not ready:
+        raise ValueError("Run the API once to apply schema changes before starting MCP")
+
+
+class InvestigationServer(FastMCP):
+    async def call_tool(self, name, arguments):
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as error:
+            if isinstance(error.__cause__, ValidationError):
+                raise ToolError("Invalid investigation arguments") from None
+            raise
 
 
 class ProposalGrant(BaseModel):
@@ -70,40 +104,56 @@ def authenticate(token: str, path: Path) -> Grant:
     return matched
 
 
-def create_server(grant: Grant) -> FastMCP:
-    server = FastMCP("OpsPilot AI")
+def create_server(grant: Grant, engine) -> FastMCP:
+    server = InvestigationServer("OpsPilot AI")
     calls = 0
     lock = Lock()
+    allowed_endpoints = frozenset(grant.endpoint_ids)
 
-    def unavailable(endpoint_id: int) -> None:
+    def count_call() -> None:
         nonlocal calls
         with lock:
             if calls >= MAX_SESSION_CALLS:
                 raise ToolError("MCP session call limit reached")
             calls += 1
-        if endpoint_id not in grant.endpoint_ids:
-            raise ToolError("Endpoint is outside the MCP grant")
-        raise ToolError("Tool is unavailable in this skeleton")
+    def read(name: str, scope: Scope, arguments: dict):
+        count_call()
+        run_id = uuid4()
+        started = monotonic()
+        executor = AuditedExecutor(engine, source="mcp", allowed_endpoints=allowed_endpoints)
+        try:
+            start_run(engine, run_id, scope, AgentSettings(provider="mcp"), source="mcp")
+            try:
+                return executor.run(name, arguments, scope, TOOL_TIMEOUT_MS)
+            finally:
+                trace = executor.trace
+                error = trace[0]["error"]
+                report = {"status": "incomplete" if error else "completed", "error": error, "warnings": []}
+                finish_run(engine, run_id, report, 0, trace, round((monotonic() - started) * 1000))
+        except HTTPException as error:
+            raise ToolError(str(error.detail)) from None
+        except Exception:
+            raise ToolError("Investigation or audit storage unavailable") from None
 
     @server.tool()
-    def get_endpoint_health(endpoint_id: ResourceId) -> None:
+    def get_endpoint_health(endpoint_id: ResourceId) -> dict[str, int | str | bool | None]:
         """Return whether the endpoint is enabled and its last recorded HTTP status and outcome. No live probe."""
-        unavailable(endpoint_id)
+        return read("get_endpoint_health", Scope(endpoint_id), {})
 
     @server.tool()
-    def get_delivery_history(endpoint_id: ResourceId, delivery_id: ResourceId | None = None) -> None:
+    def get_delivery_history(endpoint_id: ResourceId, delivery_id: ResourceId | None = None) -> list[dict[str, int | str | None]]:
         """Return up to 20 recent attempts with delivery ID, state, attempt number, HTTP status, and outcome."""
-        unavailable(endpoint_id)
+        return read("get_delivery_history", Scope(endpoint_id, delivery_id), {})
 
     @server.tool()
-    def get_delivery_failure(endpoint_id: ResourceId, delivery_id: ResourceId) -> None:
+    def get_delivery_failure(endpoint_id: ResourceId, delivery_id: ResourceId) -> dict[str, int | str | None] | None:
         """Return the latest completed failure for a delivery owned by this endpoint, or no failure."""
-        unavailable(endpoint_id)
+        return read("get_delivery_failure", Scope(endpoint_id, delivery_id), {"delivery_id": delivery_id})
 
     @server.tool()
-    def search_documentation(endpoint_id: ResourceId, query: Query) -> None:
+    def search_documentation(endpoint_id: ResourceId, query: Query) -> list[dict[str, str]]:
         """Return relevant local guide filenames and bounded, redacted excerpts for a short keyword query."""
-        unavailable(endpoint_id)
+        return read("search_documentation", Scope(endpoint_id), {"query": query})
 
     @server.tool()
     def request_retry_approval(endpoint_id: ResourceId, delivery_id: ResourceId) -> None:
@@ -112,7 +162,10 @@ def create_server(grant: Grant) -> FastMCP:
         Returns the pending approval ID and status. A human must review and approve through the operator API.
         This tool cannot approve, queue, or execute a retry.
         """
-        unavailable(endpoint_id)
+        count_call()
+        if endpoint_id not in allowed_endpoints:
+            raise ToolError("Endpoint is outside the MCP grant")
+        raise ToolError("Approval proposals are unavailable")
 
     return server
 
@@ -120,13 +173,20 @@ def create_server(grant: Grant) -> FastMCP:
 def main() -> int:
     try:
         grant = authenticate(
-            os.environ.pop("OPSPILOT_MCP_TOKEN", ""),
+            os.environ.get("OPSPILOT_MCP_TOKEN", ""),
             Path(os.environ.get("OPSPILOT_MCP_GRANTS_FILE", "mcp-grants.local.json")),
         )
     except ValueError as error:
         print(error, file=sys.stderr)
         return 1
-    create_server(grant).run(transport="stdio")
+    from app.database import engine
+
+    try:
+        require_audit_schema(engine)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
+    create_server(grant, engine).run(transport="stdio")
     return 0
 
 

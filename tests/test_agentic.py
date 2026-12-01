@@ -62,6 +62,7 @@ def test_api_agent_proposes_only_then_operator_approves_and_worker_verifies(
     assert report["approval_id"]
     assert "hidden-signing-secret" not in response.text and "private-event-data" not in response.text
     audit = postgres_client.get(f"/operator/agent-runs/{report['run_id']}", headers=OPERATOR).json()
+    assert audit["source"] == "api" and all(trace["source"] == "api" for trace in audit["tool_calls"])
     assert [trace["tool"] for trace in audit["tool_calls"]] == [
         "get_delivery_history", "get_endpoint_health", "request_retry_approval",
     ]

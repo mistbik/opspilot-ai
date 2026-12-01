@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -75,6 +76,8 @@ TOOL_ARGUMENTS = {
     "search_documentation": SearchArguments,
     "request_retry_approval": DeliveryArguments,
 }
+
+
 class ToolExecutor(Protocol):
     def run(self, name: str, arguments: dict, scope: Scope, timeout_ms: int) -> object: ...
 
@@ -91,10 +94,21 @@ def attempt_projection(row: dict) -> dict:
 
 
 class DatabaseToolExecutor:
-    def __init__(self, engine):
+    def __init__(self, engine, *, allowed_endpoints: frozenset[int] | None = None):
         self.engine = engine
+        self.allowed_endpoints = allowed_endpoints
 
     def run(self, name: str, arguments: dict, scope: Scope, timeout_ms: int) -> object:
+        if self.allowed_endpoints is not None and scope.endpoint_id not in self.allowed_endpoints:
+            raise HTTPException(403, "Endpoint is outside the MCP grant")
+        if name not in TOOL_ARGUMENTS:
+            raise HTTPException(403, "Tool is outside the investigation policy")
+        try:
+            arguments = TOOL_ARGUMENTS[name].model_validate(arguments).model_dump()
+        except ValidationError:
+            raise HTTPException(422, "Invalid investigation arguments") from None
+        if scope.delivery_id is not None and arguments.get("delivery_id", scope.delivery_id) != scope.delivery_id:
+            raise HTTPException(403, "Delivery is outside the investigation scope")
         deadline = monotonic() + timeout_ms / 1000
         with Session(self.engine) as session, session.begin():
             connection = session.connection()
@@ -104,15 +118,26 @@ class DatabaseToolExecutor:
             connection.execute(select(func.set_config("statement_timeout", str(remaining_ms), True)))
             tools = ServiceTools(session)
             if name == "get_endpoint_health":
-                return tools.get_endpoint_health(scope.endpoint_id)
+                health = tools.get_endpoint_health(scope.endpoint_id)
+                status = health["last_observed_status"]
+                outcome = health["last_observed_outcome"]
+                return {
+                    "endpoint_id": scope.endpoint_id, "enabled": health["enabled"] is True,
+                    "last_observed_status": status if type(status) is int and 100 <= status <= 599 else None,
+                    "last_observed_outcome": outcome if outcome in OUTCOMES else None,
+                }
             if name == "get_delivery_history":
-                return tools.get_delivery_history(scope.endpoint_id, scope.delivery_id)
+                return [attempt_projection(row)
+                        for row in tools.get_delivery_history(scope.endpoint_id, scope.delivery_id)[:20]]
             if name == "search_documentation":
-                return tools.search_documentation(arguments["query"])
+                return [
+                    {"filename": safe_excerpt(row["filename"])[:100], "excerpt": safe_excerpt(row["excerpt"])}
+                    for row in tools.search_documentation(arguments["query"])[:2]
+                ]
             delivery_id = arguments["delivery_id"]
             failure = tools.get_delivery_failure(scope.endpoint_id, delivery_id)
             if name == "get_delivery_failure":
-                return failure
+                return attempt_projection(failure) if failure else None
             if (not failure or failure["delivery_status"] != "dead_lettered"
                     or failure["outcome"] not in TROUBLESHOOTING_OUTCOMES):
                 return None
