@@ -1,0 +1,9 @@
+{
+  "grants": [
+    {
+      "token_sha256": "REPLACE_WITH_64_LOWERCASE_HEX_CHARACTERS",
+      "endpoint_ids": [1],
+      "retry_proposals": []
+    }
+  ]
+}

@@ -2,6 +2,7 @@
 __pycache__/
 .env
 .env.*
+mcp-grants.local.json
 .vscode/
 .pytest_cache/
 *.pyc
