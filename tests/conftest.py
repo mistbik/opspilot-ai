@@ -14,6 +14,7 @@ from app import database, main, security
 def signing_secret(monkeypatch):
     secret = "pytest-signing-secret"
     monkeypatch.setattr(security, "WEBHOOK_SECRET", secret)
+    monkeypatch.setenv("OPSPILOT_AGENT_PROVIDER", "offline")
     return secret
 
 

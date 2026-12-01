@@ -38,12 +38,15 @@ class ServiceTools:
             "last_observed_outcome": last.outcome if last else None,
         }
 
-    def get_delivery_history(self, endpoint_id: int) -> list[dict]:
-        rows = self.session.execute(
+    def get_delivery_history(self, endpoint_id: int, delivery_id: int | None = None) -> list[dict]:
+        statement = (
             select(Delivery, DeliveryAttempt).join(DeliveryAttempt)
             .where(Delivery.endpoint_id == endpoint_id)
             .order_by(DeliveryAttempt.id.desc()).limit(20)
         )
+        if delivery_id is not None:
+            statement = statement.where(Delivery.id == delivery_id)
+        rows = self.session.execute(statement)
         return [attempt_evidence(delivery, attempt) for delivery, attempt in rows]
 
     def get_delivery_failure(self, endpoint_id: int, delivery_id: int) -> dict | None:
@@ -61,19 +64,23 @@ class ServiceTools:
         return attempt_evidence(delivery, attempt) if attempt else None
 
     def search_documentation(self, query: str) -> list[dict]:
-        terms = re.findall(r"[a-z0-9]+", query.lower())
-        matches = []
-        for path in sorted(DOCUMENTS.glob("*.md")):
-            content = path.read_text(encoding="utf-8")
-            tokens = set(re.findall(r"[a-z0-9]+", content.lower()))
-            score = sum(term in tokens for term in terms)
-            if score:
-                matches.append((score, path.name, content))
-        matches.sort(key=lambda match: (-match[0], match[1]))
-        return [
-            {"filename": filename, "excerpt": content.split("\n\n")[1].strip()}
-            for _, filename, content in matches[:2]
-        ]
+        return search_documentation(query)
 
     def request_retry_approval(self, delivery_id: int) -> dict:
         return approval_details(self.session, request_retry_approval(self.session, delivery_id))
+
+
+def search_documentation(query: str) -> list[dict]:
+    terms = re.findall(r"[a-z0-9]+", query.lower())
+    matches = []
+    for path in sorted(DOCUMENTS.glob("*.md")):
+        content = path.read_text(encoding="utf-8")
+        tokens = set(re.findall(r"[a-z0-9]+", content.lower()))
+        score = sum(term in tokens for term in terms)
+        if score:
+            matches.append((score, path.name, content))
+    matches.sort(key=lambda match: (-match[0], match[1]))
+    return [
+        {"filename": filename, "excerpt": content.partition("\n\n")[2].partition("\n\n")[0].strip()}
+        for _, filename, content in matches[:2]
+    ]
