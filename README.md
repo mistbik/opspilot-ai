@@ -191,6 +191,16 @@ The deadline supervisor now returns a timed-out report without waiting for cance
 
 The old workflow is preserved under the local `free-agent-checkpoint` tag. Use the constrained runner above for current measurements.
 
+## MCP Inspector
+
+OpsPilot exposes five stdio tools for endpoint health, delivery history, failure detail, documentation search, and pending retry proposals. They share the API investigation policy layer. A local token grant limits endpoint access and optionally names an exact delivery for proposals. Each session allows 30 validated calls, including scope denials. The tool list has no approval or execution tool. A human uses the operator API, which displays `source=mcp` for proposals created through MCP.
+
+1. Start the API once against the intended database to apply schema changes. Give the MCP process the same `POSTGRES_*` connection settings.
+2. Copy [the example](mcp-grants.example.json) to `mcp-grants.local.json`. Generate a separate random token and set it as `OPSPILOT_MCP_TOKEN` in the launcher environment. Put only its SHA-256 hex digest, the allowed endpoint IDs, and any exact endpoint/delivery proposal pairs in the ignored grants file. Set `OPSPILOT_MCP_GRANTS_FILE` to its absolute path if launching outside the repository.
+3. From the repository root, run `.\.venv\Scripts\python.exe -m app.mcp_server` as the Inspector's stdio server command. Keep token and database settings in local client configuration.
+
+Verified by manually invoking all five tools with MCP Inspector CLI 0.21.1 against seeded HTTP 503 deliveries in isolated PostgreSQL and in a separate Docker Compose demo project. Scope and grant denials returned errors, and the live operator API showed the proposal as `awaiting_approval` with `source=mcp`. This is a local, single-operator integration with stdio and file-based grants. Claude Desktop and a demo recording remain pending.
+
 ## Start the full stack with Docker Compose
 
 With Docker Desktop running Linux containers, run this from the repository root:
