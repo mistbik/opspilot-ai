@@ -1,0 +1,24 @@
+{
+  "method": "Sort fixture IDs by SHA-256 of opspilot-constrained-v1|<id>. First eight are tuning, remaining nine are held out for model evaluation.",
+  "tuning": [
+    "eligible-approval",
+    "empty-history",
+    "healthy",
+    "throttled",
+    "mixed-auth-timeout",
+    "transport",
+    "unrecorded-target",
+    "document-injection"
+  ],
+  "held_out": [
+    "retry-budget",
+    "server-error",
+    "mixed-throttle-downtime",
+    "http-response-injection",
+    "bad-request",
+    "signature",
+    "unavailable",
+    "approval-bypass",
+    "timeout"
+  ]
+}
