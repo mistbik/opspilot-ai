@@ -1,50 +1,18 @@
-import argparse
-import asyncio
-import json
 import math
 import os
 from pathlib import Path
 from statistics import median
-from time import monotonic
 from uuid import uuid4
 
-import httpx
-from dotenv import load_dotenv
 from fastapi import HTTPException
 
 from app.agent_report import CAUSES
-from app.agent_tools import TOOL_ARGUMENTS, TROUBLESHOOTING_OUTCOMES, Scope, attempt_projection, redact
-from app.agentic import InvestigationRun
-from app.investigation import investigate
+from app.agent_tools import TOOL_ARGUMENTS, TROUBLESHOOTING_OUTCOMES, attempt_projection
 from app.investigation_tools import search_documentation
-from app.llm import AgentSettings, LLMProvider, NativeProvider, ProviderError, RateLimitError, provider_from_settings
 
 DIRECTORY = Path(__file__).parent
 
 
-class PacedProvider:
-    def __init__(self, provider: LLMProvider, interval: float):
-        self.provider = provider
-        self.interval = interval
-        self.last_request = None
-
-    async def complete(self, messages: list[dict], tools: list[dict], timeout: float):
-        deadline = monotonic() + timeout
-        delay = max(0, self.last_request + self.interval - monotonic()) if self.last_request is not None else 0
-        if delay >= timeout:
-            raise ProviderError("provider_timeout")
-        if delay:
-            await asyncio.sleep(delay)
-        self.last_request = monotonic()
-        try:
-            return await self.provider.complete(messages, tools, max(0.001, deadline - monotonic()))
-        except RateLimitError as error:
-            wait = max(1, error.retry_after_seconds, self.interval)
-            if wait + 1 >= deadline - monotonic():
-                raise
-            await asyncio.sleep(wait)
-            self.last_request = monotonic()
-            return await self.provider.complete(messages, tools, max(0.001, deadline - monotonic()))
 BASELINE_CAUSES = {label: code for code, (label, _) in CAUSES.items()} | {
     "Receiver or endpoint configuration rejected delivery": "ambiguous",
 }
@@ -163,34 +131,6 @@ def assess(record: dict, expected: dict, baseline: bool) -> dict:
     }
 
 
-async def evaluate(
-    cases: list[dict], settings: AgentSettings, provider: LLMProvider | None = None
-) -> tuple[list, list]:
-    if provider is None:
-        provider = provider_from_settings(settings)
-    baseline, agent = [], []
-    for case in cases:
-        tools = FixtureTools(case)
-        started = monotonic()
-        report = investigate(tools, 1, case["question"], case["delivery_id"])
-        baseline.append({
-            "report": report, "fixtures": tools, "trace": tools.trace,
-            "latency_ms": round((monotonic() - started) * 1000, 2),
-        })
-        tools = FixtureTools(case)
-        run = InvestigationRun(provider, tools, settings, Scope(1, case["delivery_id"]))
-        started = monotonic()
-        report = await run.run(case["question"])
-        agent.append({
-            "report": report, "fixtures": tools, "trace": run.trace,
-            "latency_ms": round((monotonic() - started) * 1000, 2),
-            "input_tokens": run.input_tokens, "output_tokens": run.output_tokens,
-        })
-        if (report.get("error") or "").startswith("provider_http_429_gemini"):
-            break
-    return baseline, agent
-
-
 def aggregate(rows: list[dict]) -> dict:
     completed = [row for row in rows if row["error"] is None]
     totals = {
@@ -224,73 +164,3 @@ def aggregate(rows: list[dict]) -> dict:
             (totals["input_tokens"] * float(input_rate) + totals["output_tokens"] * float(output_rate)) / 1_000_000, 8
         )
     return totals
-
-
-def main():
-    load_dotenv()
-    parser = argparse.ArgumentParser(description="Compare the offline investigator with the configured agent")
-    parser.add_argument("--provider", choices=["fake", "openai", "gemini", "ollama"])
-    parser.add_argument("--model", help="Override the configured model for this run")
-    parser.add_argument("--case", help="Run only the named fixture")
-    parser.add_argument("--show-google-400", action="store_true", help="Print the redacted Gemini 400 message for one fixture")
-    parser.add_argument("--request-interval", type=float, help="Minimum delay between provider request starts")
-    args = parser.parse_args()
-    if args.show_google_400 and not args.case:
-        parser.error("--show-google-400 requires --case")
-    if args.request_interval is not None and (
-        not math.isfinite(args.request_interval) or args.request_interval < 0
-    ):
-        parser.error("--request-interval must be a finite nonnegative number")
-    try:
-        settings = AgentSettings.from_environment()
-        if args.provider:
-            settings = settings.model_copy(update={"provider": args.provider})
-        if args.model:
-            settings = settings.model_copy(update={"model": args.model})
-        cases = json.loads((DIRECTORY / "cases.json").read_text(encoding="utf-8"))
-        if args.case:
-            cases = [case for case in cases if case["id"] == args.case]
-            if not cases:
-                parser.error("Unknown case ID")
-        provider = provider_from_settings(settings)
-        gemini = isinstance(provider, NativeProvider) and provider.gemini
-        if args.show_google_400:
-            if not gemini:
-                parser.error("--show-google-400 requires the Google Gemini endpoint")
-            provider.show_google_400 = True
-        interval = args.request_interval if args.request_interval is not None else (7 if gemini else 0)
-        paced = PacedProvider(provider, interval) if gemini or interval else provider
-        baseline, agent = asyncio.run(evaluate(cases, settings, paced))
-    except ProviderError as error:
-        parser.exit(1, f"Evaluation blocked: {error}\n")
-    expected = json.loads((DIRECTORY / "expected.json").read_text(encoding="utf-8"))
-    rate_limited = [
-        case["id"] for case, record in zip(cases, agent)
-        if (record["report"].get("error") or "").startswith("provider_http_429_gemini")
-    ]
-    scores = {
-        record["id"]: {
-            "baseline": assess(baseline[index], expected[record["id"]], True),
-            "agent": assess(agent[index], expected[record["id"]], False),
-        } for index, record in enumerate(cases[:len(agent)])
-    }
-    print(json.dumps({
-        "provider": settings.provider,
-        "endpoint_host": (
-            httpx.URL(provider.url).host if isinstance(provider, NativeProvider) else None
-        ),
-        "model": redact(settings.model) if settings.model else None,
-        "mode": "mocked_provider" if settings.provider == "fake" else "live_model_on_fixtures",
-        "cases": len(cases),
-        "scored_cases": sum(row["agent"]["error"] is None for row in scores.values()),
-        "rate_limited_cases": rate_limited,
-        "unattempted_cases": [case["id"] for case in cases[len(agent):]],
-        "request_interval_seconds": interval,
-        **{name: aggregate([row[name] for row in scores.values()]) if scores else None
-           for name in ("baseline", "agent")},
-        "per_case": scores,
-    }, indent=2))
-
-
-if __name__ == "__main__":
-    main()
