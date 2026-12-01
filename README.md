@@ -1,8 +1,8 @@
-# OpsPilot AI ingestion service
+# OpsPilot AI
 
-FastAPI accepts signed webhooks and CSV or JSON uploads and stores validated events in PostgreSQL.
+OpsPilot AI accepts signed webhooks and CSV or JSON uploads, stores validated events in PostgreSQL, and delivers outbound webhooks with automatic retries. An operator can investigate failures and approve a specific manual retry.
 
-OpsPilot queues outbound webhooks, records delivery attempts and dead letters, and helps an operator investigate failures and approve a specific manual retry.
+[Docker quickstart](#start-the-full-stack-with-docker-compose) · [Investigation and approval demo](#day-2-investigation-and-approval-demo) · [Day 3 evaluation](#frozen-evaluation-results) · [Tests](#run-tests)
 
 ## Architecture
 
