@@ -2,7 +2,7 @@ import os
 import re
 from dataclasses import dataclass
 from time import monotonic
-from typing import Protocol
+from typing import Literal, Protocol
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
@@ -94,9 +94,14 @@ def attempt_projection(row: dict) -> dict:
 
 
 class DatabaseToolExecutor:
-    def __init__(self, engine, *, allowed_endpoints: frozenset[int] | None = None):
+    def __init__(
+        self, engine, *, allowed_endpoints: frozenset[int] | None = None,
+        source: Literal["api", "mcp"] = "api", proposal_grants: frozenset[tuple[int, int]] = frozenset(),
+    ):
         self.engine = engine
         self.allowed_endpoints = allowed_endpoints
+        self.source = source
+        self.proposal_grants = proposal_grants
 
     def run(self, name: str, arguments: dict, scope: Scope, timeout_ms: int) -> object:
         if self.allowed_endpoints is not None and scope.endpoint_id not in self.allowed_endpoints:
@@ -109,6 +114,9 @@ class DatabaseToolExecutor:
             raise HTTPException(422, "Invalid investigation arguments") from None
         if scope.delivery_id is not None and arguments.get("delivery_id", scope.delivery_id) != scope.delivery_id:
             raise HTTPException(403, "Delivery is outside the investigation scope")
+        if (name == "request_retry_approval" and self.source == "mcp"
+                and (scope.endpoint_id, arguments["delivery_id"]) not in self.proposal_grants):
+            raise HTTPException(403, "An exact delivery proposal grant is required")
         deadline = monotonic() + timeout_ms / 1000
         with Session(self.engine) as session, session.begin():
             connection = session.connection()
@@ -140,10 +148,12 @@ class DatabaseToolExecutor:
                 return attempt_projection(failure) if failure else None
             if (not failure or failure["delivery_status"] != "dead_lettered"
                     or failure["outcome"] not in TROUBLESHOOTING_OUTCOMES):
+                if self.source == "mcp":
+                    raise HTTPException(409, "Delivery is not eligible for a retry proposal")
                 return None
             if monotonic() >= deadline:
                 raise TimeoutError
-            proposal = tools.request_retry_approval(delivery_id)
+            proposal = tools.request_retry_approval(delivery_id, source=self.source)
             if monotonic() >= deadline:
                 raise TimeoutError
             return proposal

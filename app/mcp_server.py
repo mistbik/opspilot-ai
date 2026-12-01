@@ -26,13 +26,13 @@ MAX_SESSION_CALLS = 30
 TOOL_TIMEOUT_MS = 3000
 
 
-def require_audit_schema(engine) -> None:
+def require_mcp_schema(engine) -> None:
     try:
         with engine.connect() as connection:
             schema = inspect(connection)
             ready = all(
                 schema.has_table(table) and any(column["name"] == "source" for column in schema.get_columns(table))
-                for table in ("agent_runs", "agent_tool_calls")
+                for table in ("agent_runs", "agent_tool_calls", "retry_approvals")
             )
     except SQLAlchemyError:
         raise ValueError("MCP database unavailable") from None
@@ -109,6 +109,7 @@ def create_server(grant: Grant, engine) -> FastMCP:
     calls = 0
     lock = Lock()
     allowed_endpoints = frozenset(grant.endpoint_ids)
+    proposal_grants = frozenset((item.endpoint_id, item.delivery_id) for item in grant.retry_proposals)
 
     def count_call() -> None:
         nonlocal calls
@@ -116,11 +117,14 @@ def create_server(grant: Grant, engine) -> FastMCP:
             if calls >= MAX_SESSION_CALLS:
                 raise ToolError("MCP session call limit reached")
             calls += 1
-    def read(name: str, scope: Scope, arguments: dict):
+
+    def run_tool(name: str, scope: Scope, arguments: dict):
         count_call()
         run_id = uuid4()
         started = monotonic()
-        executor = AuditedExecutor(engine, source="mcp", allowed_endpoints=allowed_endpoints)
+        executor = AuditedExecutor(
+            engine, source="mcp", allowed_endpoints=allowed_endpoints, proposal_grants=proposal_grants,
+        )
         try:
             start_run(engine, run_id, scope, AgentSettings(provider="mcp"), source="mcp")
             try:
@@ -138,42 +142,41 @@ def create_server(grant: Grant, engine) -> FastMCP:
     @server.tool()
     def get_endpoint_health(endpoint_id: ResourceId) -> dict[str, int | str | bool | None]:
         """Return whether the endpoint is enabled and its last recorded HTTP status and outcome. No live probe."""
-        return read("get_endpoint_health", Scope(endpoint_id), {})
+        return run_tool("get_endpoint_health", Scope(endpoint_id), {})
 
     @server.tool()
     def get_delivery_history(endpoint_id: ResourceId, delivery_id: ResourceId | None = None) -> list[dict[str, int | str | None]]:
         """Return up to 20 recent attempts with delivery ID, state, attempt number, HTTP status, and outcome."""
-        return read("get_delivery_history", Scope(endpoint_id, delivery_id), {})
+        return run_tool("get_delivery_history", Scope(endpoint_id, delivery_id), {})
 
     @server.tool()
     def get_delivery_failure(endpoint_id: ResourceId, delivery_id: ResourceId) -> dict[str, int | str | None] | None:
         """Return the latest completed failure for a delivery owned by this endpoint, or no failure."""
-        return read("get_delivery_failure", Scope(endpoint_id, delivery_id), {"delivery_id": delivery_id})
+        return run_tool("get_delivery_failure", Scope(endpoint_id, delivery_id), {"delivery_id": delivery_id})
 
     @server.tool()
     def search_documentation(endpoint_id: ResourceId, query: Query) -> list[dict[str, str]]:
         """Return relevant local guide filenames and bounded, redacted excerpts for a short keyword query."""
-        return read("search_documentation", Scope(endpoint_id), {"query": query})
+        return run_tool("search_documentation", Scope(endpoint_id), {"query": query})
 
     @server.tool()
-    def request_retry_approval(endpoint_id: ResourceId, delivery_id: ResourceId) -> None:
+    def request_retry_approval(endpoint_id: ResourceId, delivery_id: ResourceId) -> dict[str, str]:
         """Request a pending approval for an eligible dead-lettered delivery with an exact delivery grant.
 
-        Returns the pending approval ID and status. A human must review and approve through the operator API.
+        Returns the pending approval ID, status, and source. A human must review and approve through the operator API.
         This tool cannot approve, queue, or execute a retry.
         """
-        count_call()
-        if endpoint_id not in allowed_endpoints:
-            raise ToolError("Endpoint is outside the MCP grant")
-        raise ToolError("Approval proposals are unavailable")
+        proposal = run_tool("request_retry_approval", Scope(endpoint_id, delivery_id), {"delivery_id": delivery_id})
+        return {key: str(proposal[key]) for key in ("approval_id", "status", "source")}
 
     return server
 
 
 def main() -> int:
+    token = os.environ.get("OPSPILOT_MCP_TOKEN", "")
     try:
         grant = authenticate(
-            os.environ.get("OPSPILOT_MCP_TOKEN", ""),
+            token,
             Path(os.environ.get("OPSPILOT_MCP_GRANTS_FILE", "mcp-grants.local.json")),
         )
     except ValueError as error:
@@ -181,8 +184,13 @@ def main() -> int:
         return 1
     from app.database import engine
 
+    operator_token = os.environ.get("OPSPILOT_OPERATOR_TOKEN", "")
+    if hmac.compare_digest(token.encode("utf-8"), operator_token.encode("utf-8")):
+        print("MCP and operator API require separate tokens", file=sys.stderr)
+        return 1
+
     try:
-        require_audit_schema(engine)
+        require_mcp_schema(engine)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 1

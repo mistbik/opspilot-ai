@@ -39,7 +39,9 @@ def database_time(session: Session):
     return session.scalar(select(func.clock_timestamp()))
 
 
-def request_retry_approval(session: Session, delivery_id: int) -> RetryApproval:
+def request_retry_approval(
+    session: Session, delivery_id: int, *, source: Literal["api", "mcp"] = "api",
+) -> RetryApproval:
     delivery = session.get(Delivery, delivery_id, with_for_update=True)
     if delivery is None:
         raise HTTPException(404, "Delivery not found")
@@ -62,7 +64,7 @@ def request_retry_approval(session: Session, delivery_id: int) -> RetryApproval:
     if existing is not None:
         return existing
     approval = RetryApproval(
-        delivery_id=delivery.id, action=RETRY_ACTION, arguments=arguments,
+        delivery_id=delivery.id, source=source, action=RETRY_ACTION, arguments=arguments,
         arguments_hash=digest, expires_at=now + APPROVAL_TTL,
     )
     session.add(approval)
@@ -121,7 +123,7 @@ def approval_details(session: Session, approval: RetryApproval) -> dict:
     elif database_time(session) >= approval.expires_at:
         status = "expired"
     return {
-        "approval_id": approval.id, "action": approval.action, "arguments": approval.arguments,
+        "approval_id": approval.id, "source": approval.source, "action": approval.action, "arguments": approval.arguments,
         "arguments_hash": approval.arguments_hash, "expires_at": approval.expires_at,
         "approved_at": approval.approved_at, "status": status, "result": result,
     }

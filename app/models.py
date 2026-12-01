@@ -129,6 +129,8 @@ class InvestigationScenario(Base):
 
 class RetryApproval(Base):
     __tablename__ = "retry_approvals"
+
+    source: Mapped[str] = mapped_column(String(10), server_default="api")
     __table_args__ = (UniqueConstraint("delivery_id", "attempt_number"),)
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, server_default=func.gen_random_uuid())

@@ -1,5 +1,6 @@
 import asyncio
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -22,9 +23,11 @@ def start_run(engine, run_id, scope: Scope, settings: AgentSettings, *, source: 
 
 
 class AuditedExecutor(DatabaseToolExecutor):
-    def __init__(self, engine, *, source: str = "api", allowed_endpoints: frozenset[int] | None = None):
-        super().__init__(engine, allowed_endpoints=allowed_endpoints)
-        self.source = source
+    def __init__(
+        self, engine, *, source: Literal["api", "mcp"] = "api", allowed_endpoints: frozenset[int] | None = None,
+        proposal_grants: frozenset[tuple[int, int]] = frozenset(),
+    ):
+        super().__init__(engine, source=source, allowed_endpoints=allowed_endpoints, proposal_grants=proposal_grants)
         self.trace = []
 
     def run(self, name, arguments, scope, timeout_ms):

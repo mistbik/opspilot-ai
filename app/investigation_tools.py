@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from typing import Literal
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -66,8 +67,10 @@ class ServiceTools:
     def search_documentation(self, query: str) -> list[dict]:
         return search_documentation(query)
 
-    def request_retry_approval(self, delivery_id: int) -> dict:
-        return approval_details(self.session, request_retry_approval(self.session, delivery_id))
+    def request_retry_approval(
+        self, delivery_id: int, *, source: Literal["api", "mcp"] = "api",
+    ) -> dict:
+        return approval_details(self.session, request_retry_approval(self.session, delivery_id, source=source))
 
 
 def search_documentation(query: str) -> list[dict]:
