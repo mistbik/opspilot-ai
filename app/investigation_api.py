@@ -38,6 +38,7 @@ class InvestigationRequest(BaseModel):
     delivery_id: Annotated[PositiveInt, Field(le=2147483647)] | None = None
     question: str = Field(min_length=1, max_length=500)
     mode: Literal["configured", "baseline"] = "configured"
+    allow_approval_proposal: bool = False
 
 
 def baseline_report(request: InvestigationRequest, include_summary: bool):
@@ -61,7 +62,8 @@ async def investigate_endpoint(request: InvestigationRequest):
     if settings.provider == "offline":
         return await run_in_threadpool(baseline_report, request, True)
     return await audited_investigation(
-        database.engine, settings, Scope(request.endpoint_id, request.delivery_id), request.question
+        database.engine, settings, Scope(request.endpoint_id, request.delivery_id), request.question,
+        allow_approval_proposal=request.allow_approval_proposal,
     )
 
 

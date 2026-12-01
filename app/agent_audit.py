@@ -5,9 +5,9 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.agent_report import build_report
+from app.agent_report import CAUSES, MISSING, build_report
 from app.agent_tools import DatabaseToolExecutor, Scope, redact
-from app.agentic import InvestigationRun
+from app.constrained_investigation import ConstrainedInvestigation
 from app.llm import AgentSettings, ProviderError, provider_from_settings
 from app.models import AgentRun, AgentToolCall
 
@@ -20,20 +20,38 @@ def start_run(engine, run_id, scope: Scope, settings: AgentSettings):
         ))
 
 
-def finish_run(engine, run_id, report: dict, run: InvestigationRun | None, latency: int):
+class AuditedExecutor(DatabaseToolExecutor):
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.trace = []
+
+    def run(self, name, arguments, scope, timeout_ms):
+        started = monotonic()
+        status = "ok"
+        try:
+            return super().run(name, arguments, scope, timeout_ms)
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            self.trace.append({
+                "tool": name, "arguments": {key: arguments[key] for key in ("delivery_id",) if key in arguments},
+                "status": status, "error": None if status == "ok" else "tool_execution_failed",
+                "latency_ms": round((monotonic() - started) * 1000),
+            })
+
+
+def finish_run(engine, run_id, report: dict, model_calls: int, trace: list, latency: int):
     with Session(engine) as session, session.begin():
         row = session.get_one(AgentRun, run_id)
         row.status = report["status"]
         row.error = report["error"] or (report["warnings"][0] if report["warnings"] else None)
         row.latency_ms = latency
-        if run is not None:
-            row.model_turns = run.turns
-            row.input_tokens = run.input_tokens
-            row.output_tokens = run.output_tokens
-            session.add_all(
-                AgentToolCall(run_id=run_id, ordinal=index, **entry)
-                for index, entry in enumerate(run.trace, start=1)
-            )
+        row.model_turns = model_calls
+        session.add_all(
+            AgentToolCall(run_id=run_id, ordinal=index, **entry)
+            for index, entry in enumerate(trace, start=1)
+        )
 
 
 def run_details(engine, run_id) -> dict | None:
@@ -57,27 +75,55 @@ def run_details(engine, run_id) -> dict | None:
         }
 
 
-async def audited_investigation(engine, settings: AgentSettings, scope: Scope, question: str) -> dict:
+def constrained_report(result: dict) -> dict:
+    decision = result["decision"]
+    if decision is None:
+        return build_report(None, {}, {}, None, result["validation_error"] or "invalid_classification")
+    code = decision["diagnosis_code"]
+    cause, action = CAUSES[code]
+    if result["approval_id"]:
+        action += " An operator may review the pending retry approval."
+    missing = decision["missing_info"] or ("attempt_history" if code == "insufficient" else None)
+    confidence = decision["confidence"]
+    uncertainty = "high" if code == "insufficient" else {"low": "high", "medium": "medium", "high": "low"}[confidence]
+    return {
+        "summary": cause, "root_cause_code": code, "suspected_root_cause": cause,
+        "supporting_evidence": [result["evidence"][key] for key in dict.fromkeys(decision["evidence_ids"])],
+        "documentation_citations": list(result["citations"].values()), "uncertainty": uncertainty,
+        "missing_information": [MISSING[missing]] if missing else [], "recommended_action": action,
+        "approval_id": result["approval_id"], "status": "completed", "error": None,
+        "warnings": [], "references_verified": True,
+    }
+
+
+async def audited_investigation(engine, settings: AgentSettings, scope: Scope, question: str, *,
+                                allow_approval_proposal: bool = False) -> dict:
     run_id = uuid4()
     await asyncio.to_thread(start_run, engine, run_id, scope, settings)
     started = monotonic()
     run = None
+    executor = AuditedExecutor(engine)
     try:
-        run = InvestigationRun(provider_from_settings(settings), DatabaseToolExecutor(engine), settings, scope)
-        report = await run.run(question)
+        run = ConstrainedInvestigation(provider_from_settings(settings), executor, scope, settings.timeout_seconds,
+                                       allow_approval_proposal=allow_approval_proposal)
+        report = constrained_report(await run.run(question))
     except ProviderError as error:
         report = build_report(None, {}, {}, None, str(error))
+    except TimeoutError:
+        report = build_report(None, {}, {}, None, "investigation_timeout")
     except asyncio.CancelledError:
-        report = build_report(None, {}, {}, run.approval_id if run else None, "investigation_cancelled")
+        report = build_report(None, {}, {}, None, "investigation_cancelled")
         await asyncio.shield(asyncio.to_thread(
-            finish_run, engine, run_id, report, run, round((monotonic() - started) * 1000)
+            finish_run, engine, run_id, report, run.model_calls if run else 0, executor.trace.copy(),
+            round((monotonic() - started) * 1000)
         ))
         raise
     except Exception:
-        report = build_report(None, {}, {}, run.approval_id if run else None, "agent_execution_failed")
+        report = build_report(None, {}, {}, None, "agent_execution_failed")
     latency = round((monotonic() - started) * 1000)
-    await asyncio.to_thread(finish_run, engine, run_id, report, run, latency)
+    await asyncio.to_thread(finish_run, engine, run_id, report, run.model_calls if run else 0,
+                            executor.trace.copy(), latency)
     return {
         **report, "run_id": run_id, "provider": settings.provider, "latency_ms": latency,
-        "input_tokens": run.input_tokens if run else None, "output_tokens": run.output_tokens if run else None,
+        "input_tokens": None, "output_tokens": None,
     }

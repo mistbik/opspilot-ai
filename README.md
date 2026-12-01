@@ -94,6 +94,36 @@ On 2026-12-02, one repeat on the eight tuning cases with the new policy moved ex
 
 The frozen configuration uses Ollama `qwen3:1.7b` digest `8f68893c685c3ddff2aa3fffce2aa60a30bb2da65ca488b61fff134a4d1730e7`, thinking disabled, and a 120-second per-case deadline. The code checkpoint freezes the prompt, schema, candidate rules, and citation policy together.
 
+### Frozen evaluation results
+
+Measured on 2026-12-02 at `d1898c7`, sequentially on CPU with Intel Iris Xe integrated graphics and 15.5 GiB RAM. The nine held-out fixtures were run once before the three full-suite repeats. The full-suite repeats include the tuning fixtures.
+
+| Diagnosis group | Baseline | Rules-only | Constrained Qwen | Free-tool Qwen at `free-agent-checkpoint` |
+| --- | ---: | ---: | ---: | ---: |
+| Held-out nine | 6/9 | 5/9 | 5/9 | Unavailable |
+| Held-out, multiple substantive candidates | 2/4 | 0/4 | 1/4 | Unavailable |
+| Full 17 | 12/17 | 10/17 | 34/51 (66.7%) | 5/17 historical |
+| Full, one substantive candidate | 6/8 | 8/8 | 19/24 | Unavailable |
+| Full, multiple substantive candidates | 4/7 | 0/7 | 9/21 | Unavailable |
+| Full, only `insufficient` | 2/2 | 2/2 | 6/6 | Unavailable |
+| Full coverage | 17/17 | 17/17 | 51/51 | Incompatible |
+| Full errors | 0 | 0 | 0 | 17 incomplete reports |
+
+The full repeats scored **13/17, 9/17, and 12/17**. Their evidence scores were 17/17, 16/17, and 17/17, and citation scores were 16/17, 12/17, and 14/17. Baseline evidence and citations were 16/17 and 12/17. Rules-only evidence and citations were 10/17 and 3/17. Held-out Qwen evidence and citations were 9/9 and 8/9. No frozen run invoked an unauthorized tool or executed a retry. The frozen evaluation disables approval proposals, and separate tests cover the approval boundary. The structured provider does not capture token counts. Median Qwen latency was 15.35 s on held-out, then 8.05 s, 6.34 s, and 6.59 s across the full repeats.
+
+The old free-tool column records the original raw diagnostic tally under the old scorer. All 17 reports were incomplete, and the historical tally cannot be read as accuracy on completed cases under the frozen scorer. The constrained model tied rules-only and trailed the baseline on held-out. Across the full repeats it improved on rules-only and trailed the baseline's per-case rate.
+
+```powershell
+git switch --detach d1898c7
+$env:OPSPILOT_OLLAMA_URL = 'http://127.0.0.1:11434'
+$env:OPSPILOT_OLLAMA_THINK = 'false'
+$env:OPSPILOT_AGENT_TIMEOUT_SECONDS = '120'
+.\.venv\Scripts\python.exe -m evals.constrained --split held_out --model qwen3:1.7b
+1..3 | ForEach-Object {
+    .\.venv\Scripts\python.exe -m evals.constrained --split all --model qwen3:1.7b
+}
+```
+
 ```mermaid
 flowchart LR
     Operator[Operator question and endpoint scope] --> Model[LangGraph model node]
